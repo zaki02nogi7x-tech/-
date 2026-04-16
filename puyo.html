@@ -1,0 +1,516 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ぷよぷよ</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body {
+  background: #1a1a2e;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  min-height: 100vh;
+  font-family: 'Segoe UI', Arial, sans-serif;
+  color: #fff;
+  user-select: none;
+}
+#wrap {
+  display: flex;
+  gap: 18px;
+  align-items: flex-start;
+  padding: 20px;
+}
+#gameCanvas {
+  border: 3px solid #2a2a4a;
+  border-radius: 4px;
+  display: block;
+}
+#side {
+  width: 140px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.box {
+  background: #16213e;
+  border: 2px solid #2a2a4a;
+  border-radius: 10px;
+  padding: 12px;
+  text-align: center;
+}
+.box-title {
+  font-size: 11px;
+  color: #778;
+  letter-spacing: 1px;
+  text-transform: uppercase;
+  margin-bottom: 5px;
+}
+.box-val {
+  font-size: 30px;
+  font-weight: bold;
+}
+#nextCanvas { display: block; margin: 0 auto; }
+.keys {
+  font-size: 11px;
+  color: #667;
+  line-height: 2;
+  text-align: left;
+}
+.keys span {
+  display: inline-block;
+  background: #22224a;
+  border: 1px solid #446;
+  border-radius: 3px;
+  padding: 0 5px;
+  font-size: 10px;
+  color: #99b;
+}
+
+/* overlay */
+#overlay {
+  display: none;
+  position: fixed;
+  inset: 0;
+  background: rgba(0,0,0,.8);
+  justify-content: center;
+  align-items: center;
+  z-index: 20;
+}
+#overlay.show { display: flex; }
+.dialog {
+  background: #16213e;
+  border: 3px solid #3a3a6a;
+  border-radius: 16px;
+  padding: 40px 50px;
+  text-align: center;
+}
+.dialog h2 { font-size: 32px; color: #e74c3c; margin-bottom: 12px; }
+.dialog .fscore { font-size: 20px; color: #aab; margin-bottom: 24px; }
+.btn {
+  padding: 12px 32px;
+  font-size: 16px;
+  background: #3498db;
+  color: #fff;
+  border: none;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: background .15s;
+}
+.btn:hover { background: #2176ae; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="side">
+    <div class="box">
+      <div class="box-title">スコア</div>
+      <div class="box-val" id="scoreEl">0</div>
+    </div>
+    <div class="box">
+      <div class="box-title">連鎖</div>
+      <div class="box-val" id="chainEl">0</div>
+    </div>
+    <div class="box">
+      <div class="box-title">NEXT</div>
+      <canvas id="nextCanvas" width="80" height="120"></canvas>
+    </div>
+    <div class="box keys">
+      <span>← →</span> 移動<br>
+      <span>Z</span> / <span>↑</span> 右回転<br>
+      <span>X</span> 左回転<br>
+      <span>↓</span> 高速落下<br>
+      <span>Space</span> 一気落下<br>
+    </div>
+  </div>
+  <canvas id="gameCanvas" width="300" height="600"></canvas>
+</div>
+
+<div id="overlay">
+  <div class="dialog">
+    <h2>ゲームオーバー</h2>
+    <div class="fscore">スコア: <strong id="finalEl">0</strong></div>
+    <button class="btn" onclick="startGame()">もう一度</button>
+  </div>
+</div>
+
+<script>
+// ===== 定数 =====
+const COLS = 6;
+const ROWS = 14;      // 2 hidden + 12 visible
+const HIDDEN = 2;
+const VISIBLE = 12;
+const CELL = 50;
+const COLORS = ['#e74c3c', '#2ecc71', '#3498db', '#f39c12', '#9b59b6'];
+const NUM_COLORS = 4;
+const BASE_INTERVAL = 800; // ms
+
+// 回転オフセット: 0=上, 1=右, 2=下, 3=左
+const ROT = [
+  { dr: -1, dc:  0 },
+  { dr:  0, dc:  1 },
+  { dr:  1, dc:  0 },
+  { dr:  0, dc: -1 },
+];
+
+// ===== DOM =====
+const gc  = document.getElementById('gameCanvas');
+const gx  = gc.getContext('2d');
+const nc  = document.getElementById('nextCanvas');
+const nx  = nc.getContext('2d');
+const scoreEl = document.getElementById('scoreEl');
+const chainEl = document.getElementById('chainEl');
+const overlay = document.getElementById('overlay');
+const finalEl = document.getElementById('finalEl');
+
+// ===== 状態 =====
+let board, cur, nxtC, score, chainN, dead, busy, soft;
+let dropT, prevT;
+let flashSet, flashOn;
+
+// ===== ゲーム開始 =====
+function startGame() {
+  const myGen = ++gen;
+  board  = Array.from({ length: ROWS }, () => Array(COLS).fill(null));
+  score  = 0; chainN = 0;
+  dead   = false; busy = false; soft = false;
+  dropT  = 0; prevT = 0;
+  flashSet = new Set(); flashOn = false;
+  nxtC   = [rand(), rand()];
+  cur    = null;
+  overlay.className = '';
+  updateUI();
+  spawn();
+  requestAnimationFrame(t => loop(t, myGen));
+}
+
+let gen = 0;
+
+function rand() { return Math.floor(Math.random() * NUM_COLORS); }
+
+// ===== スポーン =====
+function spawn() {
+  // スポーン位置(隠し行)が埋まっていたらゲームオーバー
+  if (board[1][2] !== null || board[0][2] !== null) { die(); return; }
+  cur = { pr: 1, pc: 2, rot: 0, p: nxtC[0], s: nxtC[1] };
+  nxtC = [rand(), rand()];
+  updateUI();
+}
+
+// サテライト位置計算
+function satOf(c) {
+  const o = ROT[c.rot];
+  return { r: c.pr + o.dr, c: c.pc + o.dc };
+}
+
+// 移動可能チェック
+function canShift(p, dr, dc) {
+  const nr = p.pr + dr, nc = p.pc + dc;
+  if (nc < 0 || nc >= COLS || nr >= ROWS) return false;
+  if (nr >= 0 && board[nr][nc] !== null) return false;
+  const s = satOf({ ...p, pr: nr, pc: nc });
+  if (s.c < 0 || s.c >= COLS || s.r >= ROWS) return false;
+  if (s.r >= 0 && board[s.r][s.c] !== null) return false;
+  return true;
+}
+
+// ===== 回転 =====
+function rotate(dir) {
+  if (!cur || busy || dead) return;
+  const r2 = ((cur.rot + dir) + 4) % 4;
+  let pr = cur.pr, pc = cur.pc;
+  const o = ROT[r2];
+  let sc = pc + o.dc;
+  let sr = pr + o.dr;
+
+  // 壁キック（横）
+  if (sc < 0)       { pc++; sc = pc + o.dc; }
+  else if (sc >= COLS) { pc--; sc = pc + o.dc; }
+
+  // 床キック（サテライトが床や積み上がったぷよにめり込む場合、ピボットを上へ）
+  sr = pr + o.dr;
+  if (sr >= ROWS || (sr >= 0 && board[sr][sc] !== null)) {
+    pr--; sr = pr + o.dr;
+  }
+
+  const pOk = pc >= 0 && pc < COLS && pr < ROWS && (pr < 0 || board[pr][pc] === null);
+  const sOk = sc >= 0 && sc < COLS && sr < ROWS && (sr < 0 || board[sr][sc] === null);
+  if (pOk && sOk) { cur.rot = r2; cur.pr = pr; cur.pc = pc; }
+}
+
+// ===== ロック =====
+function lockPair() {
+  const s = satOf(cur);
+  if (cur.pr >= 0 && cur.pr < ROWS) board[cur.pr][cur.pc] = cur.p;
+  if (s.r >= 0 && s.r < ROWS)       board[s.r][s.c]       = cur.s;
+  cur = null;
+}
+
+// ===== 重力 =====
+function applyGravity() {
+  let moved = true;
+  while (moved) {
+    moved = false;
+    for (let c = 0; c < COLS; c++) {
+      for (let r = ROWS - 2; r >= 0; r--) {
+        if (board[r][c] !== null && board[r + 1][c] === null) {
+          board[r + 1][c] = board[r][c];
+          board[r][c] = null;
+          moved = true;
+        }
+      }
+    }
+  }
+}
+
+// ===== 連結グループ検出 =====
+function findGroups() {
+  const vis = Array.from({ length: ROWS }, () => Array(COLS).fill(false));
+  const result = [];
+  const D = [{ dr: -1, dc: 0 }, { dr: 1, dc: 0 }, { dr: 0, dc: -1 }, { dr: 0, dc: 1 }];
+
+  for (let r = 0; r < ROWS; r++) {
+    for (let c = 0; c < COLS; c++) {
+      if (board[r][c] === null || vis[r][c]) continue;
+      const color = board[r][c];
+      const group = [];
+      const stk = [{ r, c }];
+      while (stk.length) {
+        const { r: cr, c: cc } = stk.pop();
+        if (cr < 0 || cr >= ROWS || cc < 0 || cc >= COLS) continue;
+        if (vis[cr][cc] || board[cr][cc] !== color) continue;
+        vis[cr][cc] = true;
+        group.push({ r: cr, c: cc });
+        D.forEach(d => stk.push({ r: cr + d.dr, c: cc + d.dc }));
+      }
+      if (group.length >= 4) result.push(group);
+    }
+  }
+  return result;
+}
+
+// ===== スコア計算 =====
+function calcScore(n, cnt, numColors) {
+  const chainBonus  = [0, 0, 8, 16, 32, 64, 96, 128, 160, 224, 320][Math.min(n, 10)];
+  const colorBonus  = [0, 0, 3,  6, 12, 24][Math.min(numColors, 5)];
+  return 10 * cnt * Math.max(chainBonus + colorBonus, 1);
+}
+
+const sleep = ms => new Promise(ok => setTimeout(ok, ms));
+
+// ===== 連鎖処理 =====
+async function processChains() {
+  let n = 0;
+  while (true) {
+    applyGravity();
+    await sleep(140);
+
+    const gs = findGroups();
+    if (!gs.length) break;
+
+    n++;
+    chainN = n;
+
+    const cnt = gs.reduce((s, g) => s + g.length, 0);
+    const numColors = new Set(gs.map(g => board[g[0].r][g[0].c])).size;
+    score += calcScore(n, cnt, numColors);
+    updateUI();
+
+    // フラッシュ対象を登録
+    flashSet = new Set(gs.flatMap(g => g.map(({ r, c }) => `${r},${c}`)));
+
+    // 点滅アニメーション
+    for (let i = 0; i < 7; i++) {
+      flashOn = (i % 2 === 0);
+      await sleep(75);
+    }
+
+    // 消去
+    for (const k of flashSet) {
+      const [r, c] = k.split(',').map(Number);
+      board[r][c] = null;
+    }
+    flashSet = new Set();
+    flashOn  = false;
+    await sleep(80);
+  }
+  chainN = 0;
+  updateUI();
+}
+
+function lockAndProcess() {
+  lockPair();
+  busy = true;
+  processChains().then(() => {
+    busy = false;
+    if (!dead) spawn();
+  });
+}
+
+// ===== ハードドロップ =====
+function hardDrop() {
+  if (!cur || busy || dead) return;
+  while (canShift(cur, 1, 0)) { cur.pr++; score += 2; }
+  lockAndProcess();
+  updateUI();
+}
+
+// ===== ゲームオーバー =====
+function die() {
+  dead = true;
+  finalEl.textContent = score;
+  overlay.className = 'show';
+}
+
+// ===== UI更新 =====
+function updateUI() {
+  scoreEl.textContent = score;
+  chainEl.textContent = chainN;
+  drawNext();
+}
+
+// ===== ゴースト位置 =====
+function getGhost() {
+  if (!cur) return null;
+  let g = { ...cur };
+  while (canShift(g, 1, 0)) g = { ...g, pr: g.pr + 1 };
+  return g;
+}
+
+// ===== ぷよ描画 =====
+function drawPuyo(ctx, x, y, ci, sz, alpha = 1, white = false) {
+  const r = sz / 2 - 3;
+  ctx.globalAlpha = alpha;
+  ctx.fillStyle = white ? '#fff' : COLORS[ci];
+  ctx.beginPath();
+  ctx.arc(x + sz / 2, y + sz / 2, r, 0, 2 * Math.PI);
+  ctx.fill();
+
+  if (!white) {
+    // ハイライト
+    ctx.fillStyle = 'rgba(255,255,255,.3)';
+    ctx.beginPath();
+    ctx.arc(x + sz / 2 - r * .22, y + sz / 2 - r * .28, r * .4, 0, 2 * Math.PI);
+    ctx.fill();
+
+    // 目
+    ctx.fillStyle = 'rgba(0,0,0,.55)';
+    [-1, 1].forEach(dx => {
+      ctx.beginPath();
+      ctx.arc(x + sz / 2 + dx * r * .27, y + sz / 2 - r * .06, r * .13, 0, 2 * Math.PI);
+      ctx.fill();
+    });
+
+    // 口
+    ctx.strokeStyle = 'rgba(0,0,0,.35)';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.arc(x + sz / 2, y + sz / 2 + r * .15, r * .22, .1, Math.PI - .1);
+    ctx.stroke();
+  }
+  ctx.globalAlpha = 1;
+}
+
+// ===== メイン描画 =====
+function draw() {
+  // 背景
+  gx.fillStyle = '#0d0d1a';
+  gx.fillRect(0, 0, gc.width, gc.height);
+
+  // グリッド線
+  gx.strokeStyle = '#171730';
+  gx.lineWidth = 1;
+  for (let r = 0; r <= VISIBLE; r++) {
+    gx.beginPath(); gx.moveTo(0, r * CELL); gx.lineTo(COLS * CELL, r * CELL); gx.stroke();
+  }
+  for (let c = 0; c <= COLS; c++) {
+    gx.beginPath(); gx.moveTo(c * CELL, 0); gx.lineTo(c * CELL, VISIBLE * CELL); gx.stroke();
+  }
+
+  // 盤面のぷよ（隠し行は描画しない）
+  for (let r = HIDDEN; r < ROWS; r++) {
+    for (let c = 0; c < COLS; c++) {
+      if (board[r][c] === null) continue;
+      const k  = `${r},${c}`;
+      const fl = flashSet.has(k);
+      if (fl && !flashOn) continue;         // 点滅の消えているフレームは非表示
+      drawPuyo(gx, c * CELL, (r - HIDDEN) * CELL, board[r][c], CELL, 1, fl);
+    }
+  }
+
+  // ゴースト（操作中かつアニメ中でない時）
+  if (cur && !busy) {
+    const g = getGhost();
+    if (g) {
+      const s = satOf(g);
+      if (g.pr >= HIDDEN) drawPuyo(gx, g.pc * CELL, (g.pr - HIDDEN) * CELL, cur.p, CELL, 0.2);
+      if (s.r  >= HIDDEN) drawPuyo(gx, s.c  * CELL, (s.r  - HIDDEN) * CELL, cur.s, CELL, 0.2);
+    }
+  }
+
+  // 現在のペア
+  if (cur && !busy) {
+    const s = satOf(cur);
+    if (cur.pr >= HIDDEN) drawPuyo(gx, cur.pc * CELL, (cur.pr - HIDDEN) * CELL, cur.p, CELL);
+    if (s.r    >= HIDDEN) drawPuyo(gx, s.c    * CELL, (s.r    - HIDDEN) * CELL, cur.s, CELL);
+  }
+}
+
+// ===== ネクスト描画 =====
+function drawNext() {
+  nx.fillStyle = '#0d0d1a';
+  nx.fillRect(0, 0, nc.width, nc.height);
+  const sz = 38, x = (nc.width - sz) / 2;
+  drawPuyo(nx, x, 6,        nxtC[1], sz); // サテライト（上）
+  drawPuyo(nx, x, sz + 14,  nxtC[0], sz); // ピボット（下）
+}
+
+// ===== ゲームループ =====
+function loop(t, myGen) {
+  if (myGen !== gen || dead) return;
+
+  const dt = prevT ? t - prevT : 0;
+  prevT = t;
+
+  if (cur && !busy) {
+    const interval = soft ? 45 : BASE_INTERVAL;
+    dropT += dt;
+    if (dropT >= interval) {
+      dropT = 0;
+      if (canShift(cur, 1, 0)) {
+        cur.pr++;
+        if (soft) { score++; scoreEl.textContent = score; }
+      } else {
+        lockAndProcess();
+      }
+    }
+  }
+
+  draw();
+  requestAnimationFrame(t => loop(t, myGen));
+}
+
+// ===== 入力 =====
+document.addEventListener('keydown', e => {
+  if (dead || !cur || busy) return;
+  switch (e.key) {
+    case 'ArrowLeft':  e.preventDefault(); if (canShift(cur, 0, -1)) cur.pc--; break;
+    case 'ArrowRight': e.preventDefault(); if (canShift(cur, 0,  1)) cur.pc++; break;
+    case 'ArrowDown':  e.preventDefault(); soft = true; break;
+    case 'ArrowUp':
+    case 'z': case 'Z': e.preventDefault(); rotate(1); break;
+    case 'x': case 'X': e.preventDefault(); rotate(-1); break;
+    case ' ': e.preventDefault(); hardDrop(); break;
+  }
+});
+
+document.addEventListener('keyup', e => {
+  if (e.key === 'ArrowDown') soft = false;
+});
+
+// ===== スタート =====
+startGame();
+</script>
+</body>
+</html>
